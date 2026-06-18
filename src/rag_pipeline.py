@@ -1,20 +1,35 @@
 import os
-import chromadb
+import json
+import numpy as np
+import faiss
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
-from src.config import CHROMA_DB_DIR, DATA_DIR, TOP_K_RESULTS
+from src.config import DATA_DIR, TOP_K_RESULTS
 
+# Paths for saving index locally
+INDEX_PATH = "./faiss_index.bin"
+METADATA_PATH = "./faiss_metadata.json"
 
 class LocalRAGPipeline:
     def __init__(self):
-        # Local embedding model - no API key needed, runs on your machine
         self.model = SentenceTransformer('all-MiniLM-L6-v2')
-        self.chroma_client = chromadb.PersistentClient(path=CHROMA_DB_DIR)
-        self.collection = self.chroma_client.get_or_create_collection(name="support_kb")
+        self.index = None
+        self.metadata = []  # stores {"source": ..., "text": ...} per chunk
+        self._load_or_init()
 
-    def get_embedding(self, text: str) -> list:
-        return self.model.encode(text).tolist()
+    def _load_or_init(self):
+        if os.path.exists(INDEX_PATH) and os.path.exists(METADATA_PATH):
+            self.index = faiss.read_index(INDEX_PATH)
+            with open(METADATA_PATH, "r") as f:
+                self.metadata = json.load(f)
+        else:
+            self.index = None
+            self.metadata = []
+
+    def get_embedding(self, text: str) -> np.ndarray:
+        vec = self.model.encode(text, normalize_embeddings=True)
+        return vec.astype(np.float32)
 
     def read_file(self, filepath: str) -> str:
         if filepath.endswith(".pdf"):
@@ -25,11 +40,12 @@ class LocalRAGPipeline:
                 return f.read()
 
     def ingest_all_documents(self) -> str:
-        if self.collection.count() > 0:
-            return f"Knowledge base already loaded ({self.collection.count()} chunks)"
+        if self.index is not None and len(self.metadata) > 0:
+            return f"Knowledge base already loaded ({len(self.metadata)} chunks)"
 
         splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=40)
-        total_chunks = 0
+        all_embeddings = []
+        self.metadata = []
 
         for filename in os.listdir(DATA_DIR):
             filepath = os.path.join(DATA_DIR, filename)
@@ -43,35 +59,41 @@ class LocalRAGPipeline:
                 continue
 
             chunks = splitter.split_text(content)
-            for idx, chunk in enumerate(chunks):
+            for chunk in chunks:
                 embedding = self.get_embedding(chunk)
-                chunk_id = f"{filename}_chunk_{idx}"
-                self.collection.add(
-                    ids=[chunk_id],
-                    embeddings=[embedding],
-                    metadatas=[{"source": filename, "chunk_index": idx}],
-                    documents=[chunk]
-                )
-                total_chunks += 1
+                all_embeddings.append(embedding)
+                self.metadata.append({"source": filename, "text": chunk})
 
-        return f"Ingested {total_chunks} chunks from {total_chunks} docs in {DATA_DIR}"
+        if not all_embeddings:
+            return "No documents found to ingest."
+
+        dim = len(all_embeddings[0])
+        self.index = faiss.IndexFlatIP(dim)  # Inner product = cosine similarity (normalized vectors)
+        matrix = np.stack(all_embeddings)
+        self.index.add(matrix)
+
+        # Save to disk
+        faiss.write_index(self.index, INDEX_PATH)
+        with open(METADATA_PATH, "w") as f:
+            json.dump(self.metadata, f)
+
+        return f"Ingested {len(self.metadata)} chunks from {DATA_DIR}"
 
     def retrieve_context(self, query: str) -> list:
-        query_vector = self.get_embedding(query)
-        results = self.collection.query(
-            query_embeddings=[query_vector],
-            n_results=TOP_K_RESULTS
-        )
+        if self.index is None or len(self.metadata) == 0:
+            return []
 
-        retrieved_items = []
-        if results and results.get('documents'):
-            for i in range(len(results['documents'][0])):
-                distance = results['distances'][0][i] if results.get('distances') else 0.5
-                score = max(0.0, 1.0 - distance)
-                retrieved_items.append({
-                    "text": results['documents'][0][i],
-                    "source": results['metadatas'][0][i]['source'],
-                    "score": round(score, 3)
-                })
+        query_vec = self.get_embedding(query).reshape(1, -1)
+        scores, indices = self.index.search(query_vec, TOP_K_RESULTS)
 
-        return retrieved_items
+        results = []
+        for score, idx in zip(scores[0], indices[0]):
+            if idx < 0:
+                continue
+            results.append({
+                "text": self.metadata[idx]["text"],
+                "source": self.metadata[idx]["source"],
+                "score": round(float(score), 3)
+            })
+
+        return results
